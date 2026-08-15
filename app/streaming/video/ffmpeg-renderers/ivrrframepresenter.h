@@ -271,6 +271,11 @@ struct VrrPresentRequest {
 
 struct VrrPrepareResult {
     bool prepared = false;
+    // The presenter has completed every GPU read from the decoded AVFrame, so
+    // the pacing worker may release that decoder surface before waiting for
+    // the presentation target. Backends must leave this false if Present or
+    // cancellation can still access the source frame.
+    bool sourceFrameMayBeReleased = false;
     // Some acquired images (notably Vulkan swapchain frames) can only be
     // abandoned by submitting them. The worker owns any required wait.
     bool cancellationMaySubmit = false;

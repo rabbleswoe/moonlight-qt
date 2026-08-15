@@ -219,6 +219,7 @@ D3D11VARenderer::D3D11VARenderer(int decoderSelectionPass)
       m_VrrFallbackReason(VrrFallbackReason::InitializationFailed),
       m_VrrFramePrepared(false),
       m_VrrContextLocked(false),
+      m_VrrPresentationLocked(false),
       m_VrrPresentReadyFenceValue(0),
       m_VrrPresentReadyFenceEvent(nullptr),
       m_VrrPresentReadyAvailable(false),
@@ -254,6 +255,7 @@ D3D11VARenderer::D3D11VARenderer(int decoderSelectionPass)
       m_HwDeviceContext(nullptr)
 {
     m_ContextLock = SDL_CreateMutex();
+    m_VrrPresentationLock = SDL_CreateMutex();
     DwmEnableMMCSS(TRUE);
 }
 
@@ -267,6 +269,7 @@ D3D11VARenderer::~D3D11VARenderer()
     cancelFrame();
     closeVrrRasterSource();
     SDL_DestroyMutex(m_ContextLock);
+    SDL_DestroyMutex(m_VrrPresentationLock);
 
     m_VideoVertexBuffer.Reset();
     for (auto& shader : m_VideoPixelShaders) {
@@ -1360,6 +1363,19 @@ bool D3D11VARenderer::createOverlayVertexBuffer(Overlay::OverlayType type, int w
 
 bool D3D11VARenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO stateInfo)
 {
+    // A prepared frame may keep references to the current swapchain back
+    // buffer while deliberately leaving m_ContextLock available to decode.
+    // Serialize display mutations with that prepared-frame lifetime using a
+    // separate mutex, preserving the context mutex exclusively for D3D work.
+    if (m_DecoderParams.enableVrr) {
+        SDL_LockMutex(m_VrrPresentationLock);
+    }
+    const auto unlockVrrPresentation = [this]() {
+        if (m_DecoderParams.enableVrr) {
+            SDL_UnlockMutex(m_VrrPresentationLock);
+        }
+    };
+
     if (stateInfo->stateChangeFlags & WINDOW_STATE_CHANGE_DISPLAY) {
         int adapterIndex, outputIndex;
         if (!SDL_DXGIGetOutputInfo(stateInfo->displayIndex,
@@ -1367,24 +1383,27 @@ bool D3D11VARenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO stateInfo)
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                          "SDL_DXGIGetOutputInfo() failed: %s",
                          SDL_GetError());
+            unlockVrrPresentation();
             return false;
         }
 
         // If the window moved to a different GPU, recreate the renderer
         // to see if we can use that new GPU for decoding
         if (adapterIndex != m_AdapterIndex) {
+            unlockVrrPresentation();
             return false;
         }
 
         // If an adapter was added or removed, we can't trust that our
         // old indexes are still valid for comparison.
         if (!m_Factory->IsCurrent()) {
+            unlockVrrPresentation();
             return false;
         }
 
-        // A same-GPU display move keeps this renderer alive. Serialize the
-        // refreshed swapchain eligibility with the context retained by the
-        // VRR worker from preparation through Present.
+        // A same-GPU display move keeps this renderer alive. The presentation
+        // mutex above serializes refreshed swapchain eligibility with a frame
+        // prepared by the VRR worker.
         lockContext(this);
         refreshVrrDisplayState();
         unlockContext(this);
@@ -1431,12 +1450,14 @@ bool D3D11VARenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO stateInfo)
                          "IDXGISwapChain::ResizeBuffers() failed: %x",
                          hr);
             unlockContext(this);
+            unlockVrrPresentation();
             return false;
         }
 
         // Reset swapchain-dependent resources (RTV, viewport, etc)
         if (!setupSwapchainDependentResources()) {
             unlockContext(this);
+            unlockVrrPresentation();
             return false;
         }
 
@@ -1454,7 +1475,9 @@ bool D3D11VARenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO stateInfo)
     }
 
     // Check if we've handled all state changes
-    return stateInfo->stateChangeFlags == 0;
+    const bool handled = stateInfo->stateChangeFlags == 0;
+    unlockVrrPresentation();
+    return handled;
 }
 
 bool D3D11VARenderer::checkDecoderSupport(IDXGIAdapter* adapter)
@@ -1950,6 +1973,15 @@ VrrFallbackReason D3D11VARenderer::evaluateVrrEligibility(
 
 void D3D11VARenderer::releasePreparedVrrFrame()
 {
+    // prepareFrame() deliberately drops the decoder/context mutex after the
+    // GPU-ready fence. Reacquire it only for the brief D3D cleanup/present
+    // boundary, never for the pacing wait between those operations.
+    if (m_VrrFramePrepared && !m_VrrContextLocked &&
+            m_RenderDeviceContext != nullptr) {
+        lockContext(this);
+        m_VrrContextLocked = true;
+    }
+
     // Present() unbinds the render target itself.  A cancellation does not,
     // so explicitly remove the context's reference to the back buffer before
     // a resize/device reset can tear it down.
@@ -1984,6 +2016,10 @@ void D3D11VARenderer::releasePreparedVrrFrame()
     if (m_VrrContextLocked) {
         unlockContext(this);
         m_VrrContextLocked = false;
+    }
+    if (m_VrrPresentationLocked) {
+        SDL_UnlockMutex(m_VrrPresentationLock);
+        m_VrrPresentationLocked = false;
     }
 }
 
@@ -2174,13 +2210,12 @@ bool D3D11VARenderer::waitForVrrPresentReady()
         return false;
     }
 
-    // A shared decode/render device uses this mutex in FFmpeg's device
-    // callbacks. Never wait for the GPU while retaining it: doing so stalls
-    // decode behind the render fence and recreates vrr8's first failed GPU
-    // synchronization experiment.
-    const bool releaseSharedContext =
-        m_DecodeDevice == m_RenderDevice && m_VrrContextLocked;
-    if (releaseSharedContext) {
+    // FFmpeg's D3D11 device callbacks use this mutex. Never wait for either
+    // the GPU or the later presentation target while retaining it: doing so
+    // stalls decoder output for whole frame intervals. The separate
+    // presentation mutex continues to protect swapchain lifetime.
+    const bool releaseContext = m_VrrContextLocked;
+    if (releaseContext) {
         unlockContext(this);
         m_VrrContextLocked = false;
     }
@@ -2203,11 +2238,6 @@ bool D3D11VARenderer::waitForVrrPresentReady()
     m_VrrGpuReadyWaitResultValid = true;
     m_VrrGpuReadyWaitResult = waitResult;
     m_VrrGpuReadyTimeUs = LiGetMicroseconds();
-
-    if (releaseSharedContext) {
-        lockContext(this);
-        m_VrrContextLocked = true;
-    }
 
     if (waitResult != WAIT_OBJECT_0) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
@@ -2272,10 +2302,12 @@ VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame)
         return result;
     }
 
-    // Hold the FFmpeg/D3D context lock from rendering preparation through
-    // final Present.  renderVideo() recognizes this retained lock for the
-    // separate-device fence calls, so it never recursively locks the SDL
-    // mutex while this frame is in flight.
+    SDL_LockMutex(m_VrrPresentationLock);
+    m_VrrPresentationLocked = true;
+
+    // Hold the FFmpeg/D3D context lock while recording rendering work.
+    // waitForVrrPresentReady() releases it once that work has been submitted,
+    // leaving only m_VrrPresentationLock held through the target wait.
     lockContext(this);
     m_VrrContextLocked = true;
 
@@ -2291,6 +2323,10 @@ VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame)
         releasePreparedVrrFrame();
         return result;
     }
+    // From this point releasePreparedVrrFrame() must also unbind the back
+    // buffer when the context mutex is temporarily dropped for GPU/target
+    // waits.
+    m_VrrFramePrepared = true;
 
     if (!waitForVrrPresentReady()) {
         m_VrrFallbackReason = VrrFallbackReason::AdaptivePresentationUnavailable;
@@ -2323,8 +2359,12 @@ VrrPrepareResult D3D11VARenderer::prepareFrame(AVFrame* frame)
         return result;
     }
 
-    m_VrrFramePrepared = true;
     result.prepared = true;
+    // waitForVrrPresentReady() proves all GPU reads from the AVFrame have
+    // completed. The swapchain image remains protected by
+    // m_VrrPresentationLock, so the decoder surface no longer needs to live
+    // through the target wait or Present call.
+    result.sourceFrameMayBeReleased = true;
     return result;
 }
 
@@ -2335,6 +2375,13 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
 
     if (!m_VrrFramePrepared || m_VrrSuspended) {
         return cancelFrame();
+    }
+    // Decoder callbacks have been free to use m_ContextLock during the target
+    // hold. Reacquire it only at the native presentation boundary while the
+    // separate presentation mutex continues to exclude swapchain mutation.
+    if (!m_VrrContextLocked) {
+        lockContext(this);
+        m_VrrContextLocked = true;
     }
 
     populateVrrGpuReadyFeedback(feedback);

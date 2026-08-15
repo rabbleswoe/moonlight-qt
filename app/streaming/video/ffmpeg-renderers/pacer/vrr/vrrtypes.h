@@ -50,6 +50,11 @@ public:
         return m_Frame.release();
     }
 
+    void releaseDecodedSurface()
+    {
+        m_Frame.reset();
+    }
+
     explicit operator bool() const
     {
         return m_Frame != nullptr;

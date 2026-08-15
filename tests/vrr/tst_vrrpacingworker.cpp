@@ -385,6 +385,29 @@ void testDeferredSurfaceLifetime()
            "worker destruction must release the final deferred surface");
 }
 
+void testPreparedSurfaceCanReleaseBeforePresent()
+{
+    resetFakeClock();
+    FakeVrrFramePresenter backend;
+    backend.setSourceFrameMayBeReleased(true);
+    backend.setPreSubmissionDelayUs(50000);
+    PacerTelemetry telemetry;
+    TrackedFrameLifetime lifetime;
+
+    {
+        VrrPacingWorker worker(&backend, enabledConfig(), &telemetry);
+        expect(worker.start(),
+               "worker must start for early surface-release testing");
+        worker.submit(frame(1, lifetime));
+        expect(backend.waitForPrepareCount(1),
+               "frame must be prepared before its source can be released");
+        expect(waitFor([&lifetime] { return lifetime.releases.load() == 1; }),
+               "a presenter-completed source surface must be released before Present returns");
+        expect(backend.waitForPresentCount(1),
+               "early source release must not prevent native presentation");
+    }
+}
+
 void testCancelledPresentationCountsAsDroppedOutput()
 {
     resetFakeClock();
@@ -1225,6 +1248,7 @@ int main()
     testTelemetrySnapshotsRemainCumulative();
     testSuspendDiscardAndFreshFrame();
     testDeferredSurfaceLifetime();
+    testPreparedSurfaceCanReleaseBeforePresent();
     testCancelledPresentationCountsAsDroppedOutput();
     testPresentCallSpacingSetsDisplayFloor();
     testBlockingPresentUsesWorkerCallBoundary();

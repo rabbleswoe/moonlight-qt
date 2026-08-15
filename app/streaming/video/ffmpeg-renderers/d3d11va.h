@@ -148,6 +148,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Fence> m_DecodeR2DFence, m_RenderR2DFence;
     UINT64 m_R2DFenceValue;
     SDL_mutex* m_ContextLock;
+    // Serializes swapchain/display mutations with a prepared VRR frame without
+    // blocking FFmpeg's decoder callbacks during the worker's target wait.
+    SDL_mutex* m_VrrPresentationLock;
     bool m_BindDecoderOutputTextures;
 
     DECODER_PARAMETERS m_DecoderParams;
@@ -185,6 +188,7 @@ private:
     VrrFallbackReason m_VrrFallbackReason;
     bool m_VrrFramePrepared;
     bool m_VrrContextLocked;
+    bool m_VrrPresentationLocked;
     Microsoft::WRL::ComPtr<ID3D11Fence> m_VrrPresentReadyFence;
     UINT64 m_VrrPresentReadyFenceValue;
     HANDLE m_VrrPresentReadyFenceEvent;
