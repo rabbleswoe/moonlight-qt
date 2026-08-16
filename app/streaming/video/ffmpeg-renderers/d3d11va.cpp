@@ -2107,7 +2107,13 @@ bool D3D11VARenderer::prepareFrameForPresent(AVFrame* frame)
             }
         }
 
-        m_LastColorTrc = frame->color_trc;
+        // Cache only a color-space transition that actually succeeded. A
+        // transient SetColorSpace1() failure must be retried on the next frame
+        // or the swapchain can remain in the wrong SDR/HDR transfer function
+        // for the rest of the stream.
+        if (SUCCEEDED(hr)) {
+            m_LastColorTrc = frame->color_trc;
+        }
     }
 
     return true;
