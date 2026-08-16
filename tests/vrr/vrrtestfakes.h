@@ -34,6 +34,8 @@ public:
         VrrPrepareResult result;
         std::unique_lock<std::mutex> lock(m_Mutex);
         m_PreparedFrame = frame;
+        m_PreparedFrameNumber = frame != nullptr ?
+            static_cast<int>(reinterpret_cast<intptr_t>(frame->opaque)) : -1;
         ++m_PrepareCount;
         m_Condition.notify_all();
 
@@ -42,9 +44,17 @@ public:
         }
 
         result.prepared = m_PreparationSucceeds && frame != nullptr;
+        result.sourceFrameMayBeReleased =
+            result.prepared && m_SourceFrameMayBeReleased;
         result.cancellationMaySubmit =
             m_CancellationMaySubmit && frame != nullptr;
         if (!result.prepared && !result.cancellationMaySubmit) {
+            m_PreparedFrame = nullptr;
+            m_PreparedFrameNumber = -1;
+        }
+        else if (result.sourceFrameMayBeReleased) {
+            // Model a backend that has copied the source into independently
+            // owned presentation storage and will not dereference it later.
             m_PreparedFrame = nullptr;
         }
         return result;
@@ -64,14 +74,14 @@ public:
         bool presentCancelled = false;
         {
             std::lock_guard<std::mutex> lock(m_Mutex);
-            if (m_PreparedFrame == nullptr) {
+            if (m_PreparedFrame == nullptr && m_PreparedFrameNumber < 0) {
                 feedback.cancelled = true;
                 return feedback;
             }
 
-            frameNumber = static_cast<int>(
-                reinterpret_cast<intptr_t>(m_PreparedFrame->opaque));
+            frameNumber = m_PreparedFrameNumber;
             m_PreparedFrame = nullptr;
+            m_PreparedFrameNumber = -1;
             preSubmissionDelayUs = m_PreSubmissionDelayUs;
             postSubmissionDelayUs = m_PresentDelayUs;
             presentCancelled = m_PresentCancelled;
@@ -115,16 +125,15 @@ public:
         VrrPresentFeedback feedback;
         feedback.cancelled = true;
         const bool nativeSubmitAttempted =
-            m_CancellationMaySubmit && m_PreparedFrame != nullptr;
+            m_CancellationMaySubmit && m_PreparedFrameNumber >= 0;
         if (nativeSubmitAttempted) {
             feedback.nativeBackendValid = true;
             feedback.nativeBackend = VrrNativePresentationBackend::Vulkan;
             feedback.nativePresentResultValid = true;
             feedback.nativePresentResult = m_CancelSubmits ? 0 : -1;
         }
-        if (m_CancelSubmits && m_PreparedFrame != nullptr) {
-            const int frameNumber = static_cast<int>(
-                reinterpret_cast<intptr_t>(m_PreparedFrame->opaque));
+        if (m_CancelSubmits && m_PreparedFrameNumber >= 0) {
+            const int frameNumber = m_PreparedFrameNumber;
             const uint64_t callTimeUs = LiGetMicroseconds();
             m_PresentedFrames.push_back(frameNumber);
             m_PresentCallTimesUs.push_back(callTimeUs);
@@ -135,6 +144,7 @@ public:
             feedback.submissionTimeUs = callTimeUs;
         }
         m_PreparedFrame = nullptr;
+        m_PreparedFrameNumber = -1;
         ++m_CancelCount;
         m_Condition.notify_all();
         return feedback;
@@ -169,6 +179,12 @@ public:
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
         m_CancellationMaySubmit = maySubmit;
+    }
+
+    void setSourceFrameMayBeReleased(bool mayBeReleased)
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        m_SourceFrameMayBeReleased = mayBeReleased;
     }
 
     void setPresentDelayUs(uint64_t delayUs)
@@ -288,6 +304,7 @@ private:
     VrrFallbackReason m_Support = VrrFallbackReason::NoFallback;
     bool m_PreparationSucceeds = true;
     bool m_CancellationMaySubmit = false;
+    bool m_SourceFrameMayBeReleased = false;
     bool m_CancelSubmits = false;
     bool m_BlockPreparation = false;
     bool m_ReleasePreparation = false;
@@ -300,6 +317,7 @@ private:
     size_t m_SuspendedCount = 0;
     size_t m_ResumedCount = 0;
     AVFrame* m_PreparedFrame = nullptr;
+    int m_PreparedFrameNumber = -1;
     std::vector<int> m_PresentedFrames;
     std::vector<VrrPresentRequest> m_PresentRequests;
     std::vector<uint64_t> m_PresentCallTimesUs;

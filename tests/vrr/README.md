@@ -325,8 +325,10 @@ never labels the CPU wake timestamp as an exact GPU timestamp. If preparation
 itself is late, this does not claim completion preceded the scheduled target.
 D3D11 reuses the previous post-Present observation for the diagnostic
 before-state, so deep mode does not add synchronous DXGI queries around
-`Present()`; the essential post-Present submission/latch queries are collected
-in both modes.
+`Present()`. Normal gameplay skips the diagnostic post-Present queries
+entirely. When a trace is active, the essential submission/latch queries are
+collected in both ordinary and deep capture modes, after releasing the shared
+decoder-context mutex.
 Diagnostic readiness requires exact `S_OK` results for both fence HRESULTs,
 `WAIT_OBJECT_0`, valid GPU-ready timing, and a reproducible completion bracket
 on every presented frame. It rejects any row where the

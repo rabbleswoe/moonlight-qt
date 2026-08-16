@@ -518,6 +518,14 @@ int VrrPacingWorker::run()
             continue;
         }
 
+        // D3D11 can finish copying/drawing the decoded surface before the
+        // worker's target hold. Release that surface immediately instead of
+        // retaining it for another frame interval and starving the hardware
+        // decoder's finite output pool at high stream rates.
+        if (preparation.sourceFrameMayBeReleased) {
+            frame.releaseDecodedSurface();
+        }
+
         telemetry.targetWaitEntryUs = LiGetMicroseconds();
         const VrrTargetWaitResult targetWait =
             m_TargetWaiter->waitUntil(decision.targetUs,
@@ -675,6 +683,10 @@ int VrrPacingWorker::run()
 
         VrrPresentRequest presentRequest;
         presentRequest.latchedPresentation = decision.latchedPresentation;
+        // Post-Present DXGI observations are replay evidence, not controller
+        // inputs. Keep normal gameplay off that synchronous query path.
+        presentRequest.collectPostPresentObservations =
+            m_TraceAcceptingRows.load() || m_DeepTraceEnabled;
         presentRequest.collectDiagnostics = m_DeepTraceEnabled;
 
         telemetry.presentStartUs = LiGetMicroseconds();
@@ -920,9 +932,10 @@ void VrrPacingWorker::recordSubmission(
 
 void VrrPacingWorker::deferFrame(PacedFrame&& frame)
 {
-    // Keep the last frame alive until a subsequent result so a decoder-owned
-    // surface cannot be recycled while GPU work from this present still reads
-    // it. The move assignment frees the older deferred frame outside queues.
+    // Keep the last frame alive until a subsequent result unless the presenter
+    // already proved and released its decoded surface after preparation. This
+    // prevents recycling while outstanding GPU work still reads the source.
+    // The move assignment frees the older deferred frame outside queues.
     m_DeferredFrame = std::move(frame);
 }
 

@@ -266,11 +266,22 @@ struct VrrPresentFeedback {
 // immutable after swapchain creation may ignore the preference.
 struct VrrPresentRequest {
     bool latchedPresentation = false;
+    // Request post-Present backend observations needed only by a replay
+    // trace. Normal presentation must not pay for synchronous diagnostic
+    // queries that do not participate in pacing decisions.
+    bool collectPostPresentObservations = false;
+    // Add timing brackets and other intrusive native observations around the
+    // feedback requested above.
     bool collectDiagnostics = false;
 };
 
 struct VrrPrepareResult {
     bool prepared = false;
+    // The presenter has completed every GPU read from the decoded AVFrame, so
+    // the pacing worker may release that decoder surface before waiting for
+    // the presentation target. Backends must leave this false if Present or
+    // cancellation can still access the source frame.
+    bool sourceFrameMayBeReleased = false;
     // Some acquired images (notably Vulkan swapchain frames) can only be
     // abandoned by submitting them. The worker owns any required wait.
     bool cancellationMaySubmit = false;

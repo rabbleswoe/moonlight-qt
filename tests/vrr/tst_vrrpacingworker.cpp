@@ -385,6 +385,29 @@ void testDeferredSurfaceLifetime()
            "worker destruction must release the final deferred surface");
 }
 
+void testPreparedSurfaceCanReleaseBeforePresent()
+{
+    resetFakeClock();
+    FakeVrrFramePresenter backend;
+    backend.setSourceFrameMayBeReleased(true);
+    backend.setPreSubmissionDelayUs(50000);
+    PacerTelemetry telemetry;
+    TrackedFrameLifetime lifetime;
+
+    {
+        VrrPacingWorker worker(&backend, enabledConfig(), &telemetry);
+        expect(worker.start(),
+               "worker must start for early surface-release testing");
+        worker.submit(frame(1, lifetime));
+        expect(backend.waitForPrepareCount(1),
+               "frame must be prepared before its source can be released");
+        expect(waitFor([&lifetime] { return lifetime.releases.load() == 1; }),
+               "a presenter-completed source surface must be released before Present returns");
+        expect(backend.waitForPresentCount(1),
+               "early source release must not prevent native presentation");
+    }
+}
+
 void testCancelledPresentationCountsAsDroppedOutput()
 {
     resetFakeClock();
@@ -605,6 +628,12 @@ void testImmutablePresentationContract()
     expect(requests.size() == 2 && !requests[0].latchedPresentation &&
                !requests[1].latchedPresentation,
            "an immutable presenter must never receive a per-present latch request");
+    expect(requests.size() == 2 &&
+               !requests[0].collectPostPresentObservations &&
+               !requests[1].collectPostPresentObservations &&
+               !requests[0].collectDiagnostics &&
+               !requests[1].collectDiagnostics,
+           "normal presentation must not request synchronous diagnostic feedback");
 }
 
 void testTraceCapturesEveryDeliveredFrame()
@@ -674,6 +703,15 @@ void testTraceCapturesEveryDeliveredFrame()
         expect(backend.waitForPresentCount(7),
                "the post-interrupt frame must start the refreshed display epoch");
     }
+
+    const std::vector<VrrPresentRequest> requests = backend.presentRequests();
+    expect(!requests.empty() && std::all_of(
+               requests.cbegin(), requests.cend(),
+               [](const VrrPresentRequest& request) {
+                   return request.collectPostPresentObservations &&
+                       !request.collectDiagnostics;
+               }),
+           "ordinary replay traces must request post-Present feedback without deep observations");
 
     const QByteArray expandedTrace = readExpandedTrace(tracePath);
     const QList<QByteArray> lines = expandedTrace.split('\n');
@@ -1095,7 +1133,9 @@ void testDeepTraceRequestsNativeObservationsWithoutChangingMode()
     }
 
     const std::vector<VrrPresentRequest> requests = backend.presentRequests();
-    expect(requests.size() == 1 && requests[0].collectDiagnostics,
+    expect(requests.size() == 1 &&
+               requests[0].collectPostPresentObservations &&
+               requests[0].collectDiagnostics,
            "deep trace must request adjacent native observations");
     expect(requests.size() == 1 && !requests[0].latchedPresentation,
            "deep trace must not change the controller presentation mode");
@@ -1225,6 +1265,7 @@ int main()
     testTelemetrySnapshotsRemainCumulative();
     testSuspendDiscardAndFreshFrame();
     testDeferredSurfaceLifetime();
+    testPreparedSurfaceCanReleaseBeforePresent();
     testCancelledPresentationCountsAsDroppedOutput();
     testPresentCallSpacingSetsDisplayFloor();
     testBlockingPresentUsesWorkerCallBoundary();
