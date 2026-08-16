@@ -266,6 +266,12 @@ struct VrrPresentFeedback {
 // immutable after swapchain creation may ignore the preference.
 struct VrrPresentRequest {
     bool latchedPresentation = false;
+    // Request post-Present backend observations needed only by a replay
+    // trace. Normal presentation must not pay for synchronous diagnostic
+    // queries that do not participate in pacing decisions.
+    bool collectPostPresentObservations = false;
+    // Add timing brackets and other intrusive native observations around the
+    // feedback requested above.
     bool collectDiagnostics = false;
 };
 

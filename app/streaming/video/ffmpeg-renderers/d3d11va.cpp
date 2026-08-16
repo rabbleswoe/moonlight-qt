@@ -1971,12 +1971,14 @@ VrrFallbackReason D3D11VARenderer::evaluateVrrEligibility(
     return VrrFallbackReason::NoFallback;
 }
 
-void D3D11VARenderer::releasePreparedVrrFrame()
+void D3D11VARenderer::releasePreparedVrrFrame(
+    bool backBufferAlreadyUnbound)
 {
     // prepareFrame() deliberately drops the decoder/context mutex after the
     // GPU-ready fence. Reacquire it only for the brief D3D cleanup/present
     // boundary, never for the pacing wait between those operations.
-    if (m_VrrFramePrepared && !m_VrrContextLocked &&
+    if (!backBufferAlreadyUnbound &&
+            m_VrrFramePrepared && !m_VrrContextLocked &&
             m_RenderDeviceContext != nullptr) {
         lockContext(this);
         m_VrrContextLocked = true;
@@ -1985,7 +1987,8 @@ void D3D11VARenderer::releasePreparedVrrFrame()
     // Present() unbinds the render target itself.  A cancellation does not,
     // so explicitly remove the context's reference to the back buffer before
     // a resize/device reset can tear it down.
-    if ((m_VrrFramePrepared || m_VrrContextLocked) &&
+    if (!backBufferAlreadyUnbound &&
+            (m_VrrFramePrepared || m_VrrContextLocked) &&
             m_RenderDeviceContext != nullptr) {
         m_RenderDeviceContext->OMSetRenderTargets(0, nullptr, nullptr);
     }
@@ -2372,6 +2375,8 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
     const VrrPresentRequest& request)
 {
     VrrPresentFeedback feedback;
+    const bool collectPostPresentObservations =
+        request.collectPostPresentObservations || request.collectDiagnostics;
 
     if (!m_VrrFramePrepared || m_VrrSuspended) {
         return cancelFrame();
@@ -2573,6 +2578,16 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
         return feedback;
     }
 
+    // A successful flip-model Present unbinds the back buffer. The immediate
+    // D3D work is finished, so give FFmpeg's decoder callbacks their shared
+    // context mutex back before any optional DXGI statistics calls. The
+    // presentation mutex continues to protect the swapchain and observations
+    // from a concurrent resize or display transition.
+    if (m_VrrContextLocked) {
+        unlockContext(this);
+        m_VrrContextLocked = false;
+    }
+
     feedback.presented = true;
     feedback.submissionTimeValid = true;
     feedback.submissionTimeUs = submissionTimeUs;
@@ -2586,91 +2601,98 @@ VrrPresentFeedback D3D11VARenderer::presentAdaptive(
     // the time of PresentRefreshCount. Failure (for example,
     // FRAME_STATISTICS_DISJOINT after a mode change or a composed swapchain)
     // leaves the sample invalid.
-    UINT lastPresentCount = 0;
-    if (request.collectDiagnostics) {
-        feedback.submissionIdQueryStartUs = LiGetMicroseconds();
-    }
-    const HRESULT presentCountResult =
-        m_SwapChain->GetLastPresentCount(&lastPresentCount);
-    if (request.collectDiagnostics) {
-        feedback.submissionIdQueryEndUs = LiGetMicroseconds();
-    }
-    feedback.submissionIdQueryResultValid = true;
-    feedback.submissionIdQueryResult =
-        static_cast<int64_t>(presentCountResult);
-    if (presentCountResult == S_OK) {
-        feedback.submissionIdValid = true;
-        feedback.submissionId = lastPresentCount;
-        m_VrrPriorPresentCountValid = true;
-        m_VrrPriorPresentCount = lastPresentCount;
+    if (collectPostPresentObservations) {
+        UINT lastPresentCount = 0;
+        if (request.collectDiagnostics) {
+            feedback.submissionIdQueryStartUs = LiGetMicroseconds();
+        }
+        const HRESULT presentCountResult =
+            m_SwapChain->GetLastPresentCount(&lastPresentCount);
+        if (request.collectDiagnostics) {
+            feedback.submissionIdQueryEndUs = LiGetMicroseconds();
+        }
+        feedback.submissionIdQueryResultValid = true;
+        feedback.submissionIdQueryResult =
+            static_cast<int64_t>(presentCountResult);
+        if (presentCountResult == S_OK) {
+            feedback.submissionIdValid = true;
+            feedback.submissionId = lastPresentCount;
+            m_VrrPriorPresentCountValid = true;
+            m_VrrPriorPresentCount = lastPresentCount;
+        }
+        else {
+            m_VrrPriorPresentCountValid = false;
+        }
+
+        DXGI_FRAME_STATISTICS frameStats = {};
+        uint64_t syncSampleTimeUs = 0;
+        uint64_t syncQpcFrequency = 0;
+        if (request.collectDiagnostics) {
+            feedback.frameStatsQueryStartUs = LiGetMicroseconds();
+        }
+        const HRESULT frameStatsResult =
+            m_SwapChain->GetFrameStatistics(&frameStats);
+        if (request.collectDiagnostics) {
+            feedback.frameStatsQueryEndUs = LiGetMicroseconds();
+        }
+        feedback.frameStatsQueryResultValid = true;
+        feedback.frameStatsQueryResult =
+            static_cast<int64_t>(frameStatsResult);
+        const bool syncQpcTranslated =
+            frameStatsResult == S_OK &&
+            translateVrrSyncQpcTime(
+                frameStats.SyncQPCTime, syncSampleTimeUs,
+                syncQpcFrequency);
+        if (frameStatsResult == S_OK &&
+                frameStats.SyncQPCTime.QuadPart > 0 &&
+                syncQpcFrequency != 0) {
+            feedback.latchRawSyncQpcValid = true;
+            feedback.latchRawSyncQpcTicks = static_cast<uint64_t>(
+                frameStats.SyncQPCTime.QuadPart);
+            feedback.latchRawSyncQpcFrequency = syncQpcFrequency;
+            const VrrQpcClockCorrelation& correlation =
+                vrrQpcClockCorrelation();
+            if (correlation.valid &&
+                    correlation.referenceQpc > 0) {
+                feedback.latchQpcCorrelationValid = true;
+                feedback.latchQpcCorrelationReferenceTicks =
+                    static_cast<uint64_t>(correlation.referenceQpc);
+                feedback.latchQpcCorrelationReferenceTimeUs =
+                    correlation.referenceTimeUs;
+                feedback.latchQpcCorrelationSpanTicks =
+                    correlation.bracketSpanTicks;
+            }
+        }
+        if (syncQpcTranslated) {
+            feedback.latchSampleValid = true;
+            // Retain the schema-5 field name for compatibility. Its DXGI
+            // semantics are the SyncRefreshCount clock sample documented above.
+            feedback.latchTimeUs = syncSampleTimeUs;
+            feedback.latchSubmissionId = frameStats.PresentCount;
+            feedback.latchPresentRefreshSequence =
+                frameStats.PresentRefreshCount;
+            feedback.latchRefreshSequence = frameStats.SyncRefreshCount;
+            m_VrrPriorFrameStatsValid = true;
+            m_VrrPriorFrameStatsPresentCount = frameStats.PresentCount;
+            m_VrrPriorFrameStatsTimeUs = syncSampleTimeUs;
+            m_VrrPriorFrameStatsPresentRefreshSequence =
+                frameStats.PresentRefreshCount;
+            m_VrrPriorFrameStatsRefreshSequence = frameStats.SyncRefreshCount;
+        }
+        else {
+            m_VrrPriorFrameStatsValid = false;
+        }
     }
     else {
         m_VrrPriorPresentCountValid = false;
-    }
-
-    DXGI_FRAME_STATISTICS frameStats = {};
-    uint64_t syncSampleTimeUs = 0;
-    uint64_t syncQpcFrequency = 0;
-    if (request.collectDiagnostics) {
-        feedback.frameStatsQueryStartUs = LiGetMicroseconds();
-    }
-    const HRESULT frameStatsResult =
-        m_SwapChain->GetFrameStatistics(&frameStats);
-    if (request.collectDiagnostics) {
-        feedback.frameStatsQueryEndUs = LiGetMicroseconds();
-    }
-    feedback.frameStatsQueryResultValid = true;
-    feedback.frameStatsQueryResult =
-        static_cast<int64_t>(frameStatsResult);
-    const bool syncQpcTranslated =
-        frameStatsResult == S_OK &&
-        translateVrrSyncQpcTime(
-            frameStats.SyncQPCTime, syncSampleTimeUs,
-            syncQpcFrequency);
-    if (frameStatsResult == S_OK &&
-            frameStats.SyncQPCTime.QuadPart > 0 &&
-            syncQpcFrequency != 0) {
-        feedback.latchRawSyncQpcValid = true;
-        feedback.latchRawSyncQpcTicks = static_cast<uint64_t>(
-            frameStats.SyncQPCTime.QuadPart);
-        feedback.latchRawSyncQpcFrequency = syncQpcFrequency;
-        const VrrQpcClockCorrelation& correlation =
-            vrrQpcClockCorrelation();
-        if (correlation.valid &&
-                correlation.referenceQpc > 0) {
-            feedback.latchQpcCorrelationValid = true;
-            feedback.latchQpcCorrelationReferenceTicks =
-                static_cast<uint64_t>(correlation.referenceQpc);
-            feedback.latchQpcCorrelationReferenceTimeUs =
-                correlation.referenceTimeUs;
-            feedback.latchQpcCorrelationSpanTicks =
-                correlation.bracketSpanTicks;
-        }
-    }
-    if (syncQpcTranslated) {
-        feedback.latchSampleValid = true;
-        // Retain the schema-5 field name for compatibility. Its DXGI
-        // semantics are the SyncRefreshCount clock sample documented above.
-        feedback.latchTimeUs = syncSampleTimeUs;
-        feedback.latchSubmissionId = frameStats.PresentCount;
-        feedback.latchPresentRefreshSequence =
-            frameStats.PresentRefreshCount;
-        feedback.latchRefreshSequence = frameStats.SyncRefreshCount;
-        m_VrrPriorFrameStatsValid = true;
-        m_VrrPriorFrameStatsPresentCount = frameStats.PresentCount;
-        m_VrrPriorFrameStatsTimeUs = syncSampleTimeUs;
-        m_VrrPriorFrameStatsPresentRefreshSequence =
-            frameStats.PresentRefreshCount;
-        m_VrrPriorFrameStatsRefreshSequence = frameStats.SyncRefreshCount;
-    }
-    else {
         m_VrrPriorFrameStatsValid = false;
     }
 
-    // Present(), both raster samples, and the DXGI ID/statistics queries are
-    // now one state-consistent observation. Release only after their evidence
-    // has been copied into feedback.
-    releasePreparedVrrFrame();
+    // Optional raster/statistics evidence is now copied, if requested. A
+    // successful flip-model Present already unbound the back buffer, so the
+    // remaining prepared-frame state can be released without touching the
+    // decoder context again.
+    releasePreparedVrrFrame(true);
     return feedback;
 }
 

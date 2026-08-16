@@ -683,6 +683,10 @@ int VrrPacingWorker::run()
 
         VrrPresentRequest presentRequest;
         presentRequest.latchedPresentation = decision.latchedPresentation;
+        // Post-Present DXGI observations are replay evidence, not controller
+        // inputs. Keep normal gameplay off that synchronous query path.
+        presentRequest.collectPostPresentObservations =
+            m_TraceAcceptingRows.load() || m_DeepTraceEnabled;
         presentRequest.collectDiagnostics = m_DeepTraceEnabled;
 
         telemetry.presentStartUs = LiGetMicroseconds();

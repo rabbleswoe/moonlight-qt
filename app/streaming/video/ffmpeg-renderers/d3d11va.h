@@ -71,7 +71,7 @@ private:
     void populateVrrGpuReadyFeedback(VrrPresentFeedback& feedback) const;
     VrrFallbackReason evaluateVrrEligibility(
         bool prioritizeOutputCompatibility);
-    void releasePreparedVrrFrame();
+    void releasePreparedVrrFrame(bool backBufferAlreadyUnbound = false);
     void queueRenderDeviceReset();
     void renderOverlay(Overlay::OverlayType type);
     bool createOverlayVertexBuffer(Overlay::OverlayType type, int width, int height, Microsoft::WRL::ComPtr<ID3D11Buffer>& newVertexBuffer);
